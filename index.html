@@ -1,0 +1,1197 @@
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SubSync AI Suite</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://rsms.me/inter/inter.css">
+    <style>
+      body {
+        font-family: 'Inter', sans-serif;
+      }
+      @keyframes fade-in-right {
+        from {
+          opacity: 0;
+          transform: translateX(100%);
+        }
+        to {
+          opacity: 1;
+          transform: translateX(0);
+        }
+      }
+      .animate-fade-in-right {
+        animation: fade-in-right 0.3s ease-out forwards;
+      }
+      .prose { max-width: 65ch; }
+      .prose-invert { color: #d1d5db; }
+      .prose ul { list-style-type: disc; padding-left: 1.5rem; }
+      .prose ul li { margin-top: 0.5em; margin-bottom: 0.5em; }
+    </style>
+  <script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@18.3.1",
+    "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+    "@google/genai": "https://esm.sh/@google/genai@0.14.0"
+  }
+}
+</script>
+<link rel="stylesheet" href="/index.css">
+</head>
+  <body class="bg-gray-900 text-gray-100">
+    <div id="root"></div>
+    <script type="module">
+      import React from 'react';
+      import ReactDOM from 'react-dom/client';
+      import { GoogleGenAI } from '@google/genai';
+
+      const { useState, useEffect, useCallback, useRef, createContext, useContext } = React;
+      const { createRoot } = ReactDOM;
+
+      // --- START: services/srtService.ts ---
+      const parseSrt = (srtContent) => {
+        const blocks = srtContent.trim().split(/\r?\n\r?\n/);
+        return blocks.map((block) => {
+          const lines = block.split(/\r?\n/);
+          if (lines.length < 3) return null;
+
+          const index = parseInt(lines[0], 10);
+          const timeMatch = lines[1].match(/(\d{2}:\d{2}:\d{2},\d{3}) --> (\d{2}:\d{2}:\d{2},\d{3})/);
+          if (!timeMatch) return null;
+
+          const startTime = timeMatch[1];
+          const endTime = timeMatch[2];
+          const text = lines.slice(2).join('\n');
+
+          return { index, startTime, endTime, text };
+        }).filter((block) => block !== null);
+      };
+
+      const timeToMs = (time) => {
+        const parts = time.split(/[:,]/);
+        return (
+          parseInt(parts[0], 10) * 3600000 +
+          parseInt(parts[1], 10) * 60000 +
+          parseInt(parts[2], 10) * 1000 +
+          parseInt(parts[3], 10)
+        );
+      };
+
+      const msToTime = (ms) => {
+        const date = new Date(ms);
+        const hours = date.getUTCHours().toString().padStart(2, '0');
+        const minutes = date.getUTCMinutes().toString().padStart(2, '0');
+        const seconds = date.getUTCSeconds().toString().padStart(2, '0');
+        const milliseconds = date.getUTCMilliseconds().toString().padStart(3, '0');
+        return `${hours}:${minutes}:${seconds},${milliseconds}`;
+      };
+
+      const adjustTimestamps = (blocks, percentage) => {
+        const expansionFactor = percentage / 100;
+        let timeOffsetMs = 0;
+
+        return blocks.map(block => {
+          const startTimeMs = timeToMs(block.startTime);
+          const endTimeMs = timeToMs(block.endTime);
+
+          const newStartTimeMs = Math.round(startTimeMs + timeOffsetMs);
+
+          const originalDuration = endTimeMs - startTimeMs;
+          const durationIncrease = originalDuration * expansionFactor;
+
+          timeOffsetMs += durationIncrease;
+
+          const newEndTimeMs = Math.round(endTimeMs + timeOffsetMs);
+
+          return {
+            ...block,
+            startTime: msToTime(newStartTimeMs),
+            endTime: msToTime(newEndTimeMs),
+          };
+        });
+      };
+
+      const stringifySrt = (blocks) => {
+        return blocks.map(block => 
+          `${block.index}\n${block.startTime} --> ${block.endTime}\n${block.text}`
+        ).join('\n\n');
+      };
+      // --- END: services/srtService.ts ---
+
+      // --- START: services/trainingService.ts ---
+      const GOOD_EXAMPLES_KEY = 'gemini_good_training_examples';
+      const BAD_EXAMPLES_KEY = 'gemini_bad_training_examples';
+      const MAX_EXAMPLES = 20;
+
+      const getFromStorage = (key) => {
+          try {
+              const item = localStorage.getItem(key);
+              return item ? JSON.parse(item) : [];
+          } catch (error) {
+              console.error(`Error parsing localStorage key "${key}":`, error);
+              return [];
+          }
+      };
+
+      const setInStorage = (key, data) => {
+          try {
+              const limitedData = data.slice(-MAX_EXAMPLES);
+              localStorage.setItem(key, JSON.stringify(limitedData));
+          } catch (error) {
+              console.error(`Error setting localStorage key "${key}":`, error);
+          }
+      };
+
+      const getGoodExamples = () => getFromStorage(GOOD_EXAMPLES_KEY);
+      const addGoodExample = (example) => {
+          const examples = getGoodExamples();
+          examples.push(example);
+          setInStorage(GOOD_EXAMPLES_KEY, examples);
+      };
+      const deleteGoodExample = (index) => {
+          const examples = getGoodExamples();
+          examples.splice(index, 1);
+          setInStorage(GOOD_EXAMPLES_KEY, examples);
+      };
+
+      const getBadExamples = () => getFromStorage(BAD_EXAMPLES_KEY);
+      const addBadExample = (example) => {
+          const examples = getBadExamples();
+          examples.push(example);
+          setInStorage(BAD_EXAMPLES_KEY, examples);
+      };
+      const deleteBadExample = (index) => {
+          const examples = getBadExamples();
+          examples.splice(index, 1);
+          setInStorage(BAD_EXAMPLES_KEY, examples);
+      };
+      // --- END: services/trainingService.ts ---
+      
+      // --- START: services/geminiService.ts ---
+      const CHUNK_SIZE = 50;
+
+      const getPromptForChunk = (chunkContent, targetLanguage) => {
+        const goodExamples = getGoodExamples();
+        const badExamples = getBadExamples();
+        let dynamicPrompt = '';
+
+        if (goodExamples.length > 0) {
+          const randomExample = goodExamples[Math.floor(Math.random() * goodExamples.length)];
+          dynamicPrompt += `
+    --- ADDITIONAL GOOD EXAMPLE ---
+    This is another example of a high-quality translation. Use it to further understand the desired narrative style.
+    Original English:
+    """
+    ${randomExample.original.substring(0, 300)}...
+    """
+    Perfect ${targetLanguage} Translation:
+    """
+    ${randomExample.translated.substring(0, 300)}...
+    """
+    --- END OF ADDITIONAL EXAMPLE ---
+    `;
+        }
+        if (badExamples.length > 0) {
+          const randomExample = badExamples[Math.floor(Math.random() * badExamples.length)];
+          dynamicPrompt += `
+    --- EXAMPLE OF A BAD TRANSLATION TO AVOID ---
+    The following is an example of a poor translation. Do NOT replicate this style. Avoid literal, disjointed translations.
+    Original English:
+    """
+    ${randomExample.original.substring(0, 300)}...
+    """
+    Incorrect, Failed Translation:
+    """
+    ${randomExample.failedTranslation.substring(0, 300)}...
+    """
+    --- END OF BAD EXAMPLE ---
+    `;
+        }
+
+        return `
+    You are an expert movie recap translator and script polisher for ${targetLanguage}. Your task is to translate the provided script into a smooth, natural, and cohesive narration script.
+    **CRITICAL STYLE GUIDE: Your main goal is to convert fragmented, line-by-line script text into a smooth, natural, narrative-style paragraph. The final translated text, when read aloud, should sound like a cohesive story, not a list of broken phrases. Use the following translation as the absolute standard for quality and structure for ALL languages.**
+    --- START OF GOLD STANDARD EXAMPLE ---
+    **Original Fragmented English Script:**
+    """
+and get them
+those inside do
+what they can
+to fend off
+the vampires
+but soon Grace
+Perline
+and Annie fall
+before Annie
+can be turned an
+emotional smoke
+stakes her as
+per her pleading
+in a valiant
+move slim
+sacrifices
+himself
+so smoke
+can escape
+with Sammy
+"""
+    **Perfect, High-Quality Burmese Narrative Translation:**
+    """
+အားလုံးကို သတ်ပစ်လိုက်ကြတော့လို့... အထဲမှာရှိတဲ့လူတွေကလည်း သွေးစုပ်ဖုတ်ကောင်တွေကို တတ်နိုင်သမျှ ခုခံတွန်းလှန်နေကြပါတယ်။ ဒါပေမဲ့ မကြာခင်မှာပဲ Grace၊ Perline နဲ့ Annie တို့ ကျဆုံးသွားခဲ့ရပါတယ်။ Annie တစ်ယောက် သွေးစုပ်ဖုတ်ကောင်အဖြစ် မပြောင်းလဲသွားခင်မှာပဲ သူမရဲ့ တောင်းဆိုချက်အရ Smoke က စိတ်မကောင်းစွာနဲ့ပဲ သူမကို သတ်ပေးလိုက်ရပါတယ်။ သတ္တိရှိလှတဲ့ Slim ကတော့ Smoke နဲ့ Sammy တို့ လွတ်မြောက်နိုင်ဖို့အတွက် သူ့အသက်ကို စတေးသွားခဲ့ပါတယ်။
+"""
+    --- END OF GOLD STANDARD EXAMPLE ---
+    ${dynamicPrompt}
+    **YOUR TASK:**
+    Apply this same principle to the script below. Translate it into ${targetLanguage} with the same high quality, ensuring the result is a smooth narrative. Do NOT add any extra information, phrases, words, or change the meaning from the original script.
+    **HOWEVER, YOU MUST FOLLOW THIS CRITICAL OUTPUT RULE:**
+    The number of output lines you generate **MUST EXACTLY MATCH** the number of lines in the original script provided to you. Break your smooth, narrative sentences naturally across the required number of lines. Do **NOT** combine everything into one line. Output ONLY the translated text.
+    **Original Script:**
+    """
+${chunkContent}
+"""
+  `;
+      };
+      
+      const translateAndPolishScript = async (scriptContent, targetLanguage, apiKeys = []) => {
+        const model = 'gemini-3-flash-preview';
+        const scriptLines = scriptContent.split('\n');
+        const userProvidedKeys = apiKeys.filter((k) => k.trim() !== '');
+        const effectiveApiKeys = userProvidedKeys.length > 0 ? userProvidedKeys : (window.process?.env?.API_KEY ? [window.process.env.API_KEY] : []);
+        if (effectiveApiKeys.length === 0) {
+            throw new Error('API_KEY not set. Please provide at least one key in the options.');
+        }
+
+        if (effectiveApiKeys.length === 1 || scriptLines.length <= CHUNK_SIZE) {
+          const apiKey = effectiveApiKeys[0];
+          const ai = new GoogleGenAI({ apiKey });
+          const prompt = getPromptForChunk(scriptContent, targetLanguage);
+          try {
+            const response = await ai.models.generateContent({ model, contents: prompt });
+            const resultText = response.text;
+            if (!resultText) throw new Error('API returned an empty response.');
+            const translatedLines = resultText.trim().split('\n');
+            if (translatedLines.length !== scriptLines.length) {
+              console.warn(`Line count mismatch. Adjusting.`);
+              return Array.from({ length: scriptLines.length }, (_, i) => translatedLines[i] || '');
+            }
+            return translatedLines;
+          } catch (error) {
+            console.error('Error calling Gemini API:', error);
+            const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred.';
+            throw new Error(`Failed to get a response from the AI service. ${errorMessage}`);
+          }
+        }
+
+        const chunks = [];
+        for (let i = 0; i < scriptLines.length; i += CHUNK_SIZE) {
+          chunks.push(scriptLines.slice(i, i + CHUNK_SIZE));
+        }
+
+        const translationPromises = chunks.map((chunk, chunkIndex) => {
+          const startingKeyIndex = chunkIndex % effectiveApiKeys.length;
+          const prioritizedKeys = [...effectiveApiKeys.slice(startingKeyIndex), ...effectiveApiKeys.slice(0, startingKeyIndex)];
+          const attemptTranslation = async (keyTryIndex) => {
+            if (keyTryIndex >= prioritizedKeys.length) {
+              console.error(`All ${prioritizedKeys.length} API keys failed for chunk ${chunkIndex}.`);
+              return chunk.map((line) => `[ERROR: All keys failed] ${line}`);
+            }
+            const currentKey = prioritizedKeys[keyTryIndex];
+            const chunkContent = chunk.join('\n');
+            const prompt = getPromptForChunk(chunkContent, targetLanguage);
+            try {
+              const ai = new GoogleGenAI({ apiKey: currentKey });
+              const response = await ai.models.generateContent({ model, contents: prompt });
+              const resultText = response.text;
+              if (!resultText) {
+                console.warn(`API returned empty response for chunk ${chunkIndex} with key ...${currentKey.slice(-4)}. Retrying...`);
+                return attemptTranslation(keyTryIndex + 1);
+              }
+              const translatedLines = resultText.trim().split('\n');
+              if (translatedLines.length !== chunk.length) {
+                console.warn(`Line count mismatch in chunk ${chunkIndex}. Adjusting.`);
+                const adjustedLines = new Array(chunk.length).fill('');
+                for (let i = 0; i < chunk.length; i++) adjustedLines[i] = translatedLines[i] || '';
+                return adjustedLines;
+              }
+              return translatedLines;
+            } catch (error) {
+              const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+              console.warn(`Attempt ${keyTryIndex + 1} for chunk ${chunkIndex} with key ...${currentKey.slice(-4)} failed. Retrying... Error: ${errorMessage}`);
+              return attemptTranslation(keyTryIndex + 1);
+            }
+          };
+          return attemptTranslation(0);
+        });
+
+        try {
+          const translatedChunks = await Promise.all(translationPromises);
+          return translatedChunks.flat();
+        } catch (error) {
+          console.error('Unhandled error during parallel translation:', error);
+          const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred.';
+          throw new Error(`Failed to process parallel translations. ${errorMessage}`);
+        }
+      };
+      
+      const analyzeScript = async (scriptContent) => {
+        const model = 'gemini-3-flash-preview';
+        const apiKey = window.process?.env?.API_KEY;
+        if (!apiKey) throw new Error('API_KEY is not set.');
+        const ai = new GoogleGenAI({ apiKey });
+        const prompt = `
+    You are a script analysis expert. Analyze the following script content and provide a concise breakdown.
+    Your analysis MUST include the following sections, clearly formatted using Markdown:
+    **Summary:**
+    A brief, one-paragraph summary of the plot.
+    **Main Characters:**
+    A bulleted list of the main characters mentioned in the script.
+    **Key Themes:**
+    A bulleted list of the key themes or motifs present in the script.
+    **Script Content:**
+    """
+    ${scriptContent}
+    """
+  `;
+        try {
+          const response = await ai.models.generateContent({ model, contents: prompt });
+          const resultText = response.text;
+          if (!resultText) throw new Error('API returned an empty analysis.');
+          return resultText.trim();
+        } catch (error) {
+          console.error('Error calling Gemini API for analysis:', error);
+          const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred.';
+          throw new Error(`Failed to get analysis from the AI service. ${errorMessage}`);
+        }
+      };
+      // --- END: services/geminiService.ts ---
+
+      // --- START: contexts/ErrorContext.tsx ---
+      const ErrorContext = createContext(undefined);
+      const ErrorProvider = ({ children }) => {
+        const [toasts, setToasts] = useState([]);
+        const showError = useCallback((message) => {
+          const newToast = { id: Date.now(), message };
+          setToasts((prevToasts) => [...prevToasts, newToast]);
+        }, []);
+        const removeToast = useCallback((id) => {
+          setToasts((prevToasts) => prevToasts.filter((toast) => toast.id !== id));
+        }, []);
+        return React.createElement(ErrorContext.Provider, { value: { showError, toasts, removeToast } }, children);
+      };
+      const useError = () => {
+        const context = useContext(ErrorContext);
+        if (context === undefined) throw new Error('useError must be used within an ErrorProvider');
+        return context;
+      };
+      // --- END: contexts/ErrorContext.tsx ---
+      
+      // --- START: components/Icons.tsx ---
+      const createIcon = (svg, extraProps = {}) => (props) => React.createElement('svg', { ...props, ...extraProps, dangerouslySetInnerHTML: { __html: svg }});
+      const iconDefaults = { xmlns:"http://www.w3.org/2000/svg", width:"24", height:"24", viewBox:"0 0 24 24", fill:"none", stroke:"currentColor", strokeWidth:"2", strokeLinecap:"round", strokeLinejoin:"round" };
+      
+      const UploadCloudIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"}), React.createElement('path', {d: "M12 12v9"}), React.createElement('path', {d: "m16 16-4-4-4 4"})));
+      const FileTextIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d: "M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"}), React.createElement('polyline', {points: "14 2 14 8 20 8"}), React.createElement('line', {x1:"16", y1:"13", x2:"8", y2:"13"}), React.createElement('line', {x1:"16", y1:"17", x2:"8", y2:"17"}), React.createElement('line', {x1:"10", y1:"9", x2:"8", y2:"9"})));
+      const XIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('line', {x1:"18", y1:"6", x2:"6", y2:"18"}), React.createElement('line', {x1:"6", y1:"6", x2:"18", y2:"18"})));
+      const SlidersIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('line', {x1:"4", y1:"21", x2:"4", y2:"14"}), React.createElement('line', {x1:"4", y1:"10", x2:"4", y2:"3"}), React.createElement('line', {x1:"12", y1:"21", x2:"12", y2:"12"}), React.createElement('line', {x1:"12", y1:"8", x2:"12", y2:"3"}), React.createElement('line', {x1:"20", y1:"21", x2:"20", y2:"16"}), React.createElement('line', {x1:"20", y1:"12", x2:"20", y2:"3"}), React.createElement('line', {x1:"1", y1:"14", x2:"7", y2:"14"}), React.createElement('line', {x1:"9", y1:"8", x2:"15", y2:"8"}), React.createElement('line', {x1:"17", y1:"16", x2:"23", y2:"16"})));
+      const SparklesIcon = (props) => React.createElement('svg', {viewBox: '0 0 20 20', fill: 'currentColor', ...props}, React.createElement('path', {fillRule:"evenodd", d:"M10 2a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 2zM5.404 4.343a.75.75 0 010 1.06l-2.475 2.475a.75.75 0 11-1.06-1.06l2.475-2.475a.75.75 0 011.06 0zm9.192 0a.75.75 0 011.06 0l2.475 2.475a.75.75 0 11-1.06 1.06l-2.475-2.475a.75.75 0 010-1.06zM10 18a.75.75 0 01-.75-.75v-3.5a.75.75 0 011.5 0v3.5A.75.75 0 0110 18zM4.343 14.596a.75.75 0 010-1.06l2.475-2.475a.75.75 0 111.06 1.06l-2.475 2.475a.75.75 0 01-1.06 0zm11.314 0a.75.75 0 01-1.06 0l-2.475-2.475a.75.75 0 111.06-1.06l2.475 2.475a.75.75 0 010 1.06zM2 10a.75.75 0 01.75-.75h3.5a.75.75 0 010 1.5h-3.5A.75.75 0 012 10zm14.5 0a.75.75 0 01.75-.75h3.5a.75.75 0 010 1.5h-3.5a.75.75 0 01-.75-.75z", clipRule:"evenodd"}));
+      const AlertTriangleIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"}), React.createElement('line', {x1:"12", y1:"9", x2:"12", y2:"13"}), React.createElement('line', {x1:"12", y1:"17", x2:"12.01", y2:"17"})));
+      const CheckCircleIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d: "M22 11.08V12a10 10 0 1 1-5.93-9.14"}), React.createElement('polyline', {points: "22 4 12 14.01 9 11.01"})));
+      const LoaderIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('line', {x1:"12", y1:"2", x2:"12", y2:"6"}), React.createElement('line', {x1:"12", y1:"18", x2:"12", y2:"22"}), React.createElement('line', {x1:"4.93", y1:"4.93", x2:"7.76", y2:"7.76"}), React.createElement('line', {x1:"16.24", y1:"16.24", x2:"19.07", y2:"19.07"}), React.createElement('line', {x1:"2", y1:"12", x2:"6", y2:"12"}), React.createElement('line', {x1:"18", y1:"12", x2:"22", y2:"12"}), React.createElement('line', {x1:"4.93", y1:"19.07", x2:"7.76", y2:"16.24"}), React.createElement('line', {x1:"16.24", y1:"7.76", x2:"19.07", y2:"4.93"})));
+      const ClipboardIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('rect', {x:"9", y:"9", width:"13", height:"13", rx:"2", ry:"2"}), React.createElement('path', {d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"})));
+      const CheckIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement('polyline', {points: "20 6 9 17 4 12"}));
+      const DownloadIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d:"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"}), React.createElement('polyline', {points:"7 10 12 15 17 10"}), React.createElement('line', {x1:"12", y1:"15", x2:"12", y2:"3"})));
+      const ScissorsIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('circle', {cx:"6", cy:"6", r:"3"}), React.createElement('circle', {cx:"6", cy:"18", r:"3"}), React.createElement('line', {x1:"20", y1:"4", x2:"8.12", y2:"15.88"}), React.createElement('line', {x1:"14.47", y1:"14.48", x2:"20", y2:"20"}), React.createElement('line', {x1:"8.12", y1:"8.12", x2:"12", y2:"12"})));
+      const ShieldCheckIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d:"M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"}), React.createElement('path', {d:"m9 12 2 2 4-4"})));
+      const ImageIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('rect', {x:"3", y:"3", width:"18", height:"18", rx:"2", ry:"2"}), React.createElement('circle', {cx:"8.5", cy:"8.5", r:"1.5"}), React.createElement('polyline', {points:"21 15 16 10 5 21"})));
+      const MessageSquareIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement('path', {d:"M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"}));
+      const SendIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('line', {x1:"22", y1:"2", x2:"11", y2:"13"}), React.createElement('polygon', {points:"22 2 15 22 11 13 2 9 22 2"})));
+      const UserIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d:"M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"}), React.createElement('circle', {cx:"12", cy:"7", r:"4"})));
+      const BotIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('rect', {x:"3", y:"11", width:"18", height:"10", rx:"2"}), React.createElement('path', {d:"M7 11V7a5 5 0 0 1 10 0v4"}), React.createElement('line', {x1:"12", y1:"15", x2:"12", y2:"17"}), React.createElement('line', {x1:"8", y1:"15", x2:"8", y2:"17"}), React.createElement('line', {x1:"16", y1:"15", x2:"16", y2:"17"})));
+      const GoogleIcon = (props) => React.createElement('svg', {xmlns: "http://www.w3.org/2000/svg", width: "24", height: "24", viewBox: "0 0 24 24", fill: 'currentColor', ...props}, React.createElement('path', {d:"M21.35,11.1H12.18V13.83H18.69C18.36,17.64 15.19,19.27 12.19,19.27C8.36,19.27 5,16.25 5,12C5,7.75 8.36,4.73 12.19,4.73C14.04,4.73 15.3,5.5 15.9,6.03L17.93,4.12C16.33,2.67 14.39,2 12.19,2C7.22,2 3.23,6.25 3.23,12C3.23,17.75 7.22,22 12.19,22C17.6,22 21.54,18.05 21.54,12.29C21.54,11.77 21.48,11.42 21.35,11.1Z"}));
+      const BrainCircuitIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d:"M12 2a2.5 2.5 0 0 0-2.5 2.5v.7a1.3 1.3 0 0 1-1.3 1.3h-.7a2.5 2.5 0 0 0 0 5h.7c.7 0 1.3.6 1.3 1.3v.7a2.5 2.5 0 0 0 5 0v-.7a1.3 1.3 0 0 1 1.3-1.3h.7a2.5 2.5 0 0 0 0-5h-.7a1.3 1.3 0 0 1-1.3-1.3v-.7A2.5 2.5 0 0 0 12 2Z"}), React.createElement('path', {d:"M12 11.5v1.8M10.2 3.5a2.5 2.5 0 0 0-2.3 1.2M14.1 3.5a2.5 2.5 0 0 1 2.3 1.2M20.5 10.2a2.5 2.5 0 0 1-1.2 2.3M20.5 13.8a2.5 2.5 0 0 1-1.2-2.3M3.5 10.2a2.5 2.5 0 0 0 1.2 2.3M3.5 13.8a2.5 2.5 0 0 0 1.2-2.3M10.2 20.5a2.5 2.5 0 0 1 2.3-1.2M13.8 20.5a2.5 2.5 0 0 0 2.3-1.2"})));
+      const GraduationCapIcon = (props) => React.createElement('svg', {...iconDefaults, ...props}, React.createElement(React.Fragment, null, React.createElement('path', {d:"M22 10v6M2 10l10-5 10 5-10 5z"}), React.createElement('path', {d:"M6 12v5c0 1.7 3.1 3 7 3s7-1.3 7-3v-5"})));
+      // --- END: components/Icons.tsx ---
+
+      // --- START: components/Toast.tsx ---
+      const Toast = ({ message, onDismiss }) => {
+        useEffect(() => {
+          const timer = setTimeout(() => { onDismiss(); }, 5000);
+          return () => { clearTimeout(timer); };
+        }, [onDismiss]);
+        return React.createElement('div', { className: "bg-red-600 text-white p-4 rounded-lg shadow-lg flex items-start space-x-3 animate-fade-in-right" },
+          React.createElement('div', { className: 'flex-shrink-0' }, React.createElement(AlertTriangleIcon, { className: "w-6 h-6" })),
+          React.createElement('div', { className: 'flex-1' }, 
+            React.createElement('p', { className: "font-bold" }, 'Error'),
+            React.createElement('p', { className: "text-sm" }, message)
+          ),
+          React.createElement('div', { className: 'flex-shrink-0' }, 
+            React.createElement('button', { onClick: onDismiss, className: "p-1 rounded-full hover:bg-red-500 transition-colors" }, 
+              React.createElement(XIcon, { className: "w-5 h-5" })
+            )
+          )
+        );
+      };
+      // --- END: components/Toast.tsx ---
+
+      // --- START: components/ToastContainer.tsx ---
+      const ToastContainer = () => {
+        const { toasts, removeToast } = useError();
+        return React.createElement('div', { className: "fixed top-5 right-5 z-50 space-y-3 w-full max-w-sm" },
+          toasts.map((toast) => React.createElement(Toast, {
+            key: toast.id,
+            message: toast.message,
+            onDismiss: () => removeToast(toast.id),
+          }))
+        );
+      };
+      // --- END: components/ToastContainer.tsx ---
+      
+      // --- START: components/FileUpload.tsx ---
+      const FileUpload = ({ id, label, file, onFileChange, accept }) => {
+        const handleFileChange = (event) => {
+          const files = event.target.files;
+          onFileChange(files && files.length > 0 ? files[0] : null);
+        };
+        const handleRemoveFile = (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          onFileChange(null);
+          const input = document.getElementById(id);
+          if (input) input.value = '';
+        };
+        return React.createElement('div', { className: "w-full" },
+          React.createElement('label', { htmlFor: id, className: "block text-sm font-medium text-gray-300 mb-2" }, label),
+          React.createElement('div', { className: "mt-1 flex justify-center px-6 pt-5 pb-6 border-2 border-gray-600 border-dashed rounded-md hover:border-indigo-400 transition-colors duration-200 bg-gray-900/50 cursor-pointer" },
+            React.createElement('div', { className: "space-y-1 text-center w-full" },
+              file ?
+                React.createElement('div', { className: "flex items-center justify-between text-gray-300" },
+                  React.createElement('div', { className: "flex items-center gap-2" },
+                    React.createElement(FileTextIcon, { className: "w-6 h-6 text-indigo-400" }),
+                    React.createElement('span', { className: "font-medium truncate", title: file.name }, file.name)
+                  ),
+                  React.createElement('button', { onClick: handleRemoveFile, className: "text-gray-400 hover:text-red-400 p-1 rounded-full" },
+                    React.createElement(XIcon, { className: "w-5 h-5" })
+                  )
+                ) :
+                React.createElement(React.Fragment, null,
+                  React.createElement(UploadCloudIcon, { className: "mx-auto h-12 w-12 text-gray-500" }),
+                  React.createElement('div', { className: "flex text-sm text-gray-400" },
+                    React.createElement('label', { htmlFor: id, className: "relative cursor-pointer bg-gray-800 rounded-md font-medium text-indigo-400 hover:text-indigo-300 focus-within:outline-none focus-within:ring-2 focus-within:ring-offset-2 focus-within:ring-offset-gray-900 focus-within:ring-indigo-500 px-1" },
+                      React.createElement('span', null, 'Upload a file'),
+                      React.createElement('input', { id, name: id, type: "file", className: "sr-only", accept, onChange: handleFileChange })
+                    ),
+                    React.createElement('p', { className: "pl-1" }, 'or drag and drop')
+                  ),
+                  React.createElement('p', { className: "text-xs text-gray-500" }, `${accept} file required`)
+                )
+            )
+          )
+        );
+      };
+      // --- END: components/FileUpload.tsx ---
+      
+      // --- START: components/OptionsPanel.tsx ---
+      const OptionsPanel = ({ targetLanguage, setTargetLanguage, expansionPercentage, setExpansionPercentage, apiKeys, setApiKeys }) => {
+        return React.createElement('section', { className: 'space-y-6' },
+          React.createElement('div', { className: 'flex items-center gap-2 text-lg font-semibold text-gray-200' },
+            React.createElement(SlidersIcon, { className: 'w-6 h-6 text-indigo-400' }),
+            React.createElement('h3', null, 'Configuration')
+          ),
+          React.createElement('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-6' },
+            React.createElement('div', null,
+              React.createElement('label', { htmlFor: 'target-language', className: 'block text-sm font-medium text-gray-300' }, 'Target Language'),
+              React.createElement('input', { id: 'target-language', type: 'text', value: targetLanguage, onChange: (e) => setTargetLanguage(e.target.value), className: 'mt-1 block w-full bg-gray-900/70 border border-gray-600 rounded-md shadow-sm py-2 px-3 text-gray-200 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm', placeholder: 'e.g., Spanish' })
+            )
+          ),
+          React.createElement('div', null,
+            React.createElement('label', { className: 'block text-sm font-medium text-gray-300 mb-2' }, 'Narration Style'),
+            React.createElement('div', { className: 'p-4 rounded-lg bg-indigo-900/50 ring-2 ring-indigo-500' },
+              React.createElement('div', { className: 'text-sm' },
+                React.createElement('h4', { className: 'font-bold text-white text-base' }, 'Movie Recap Narrative Style'),
+                React.createElement('p', { className: 'text-indigo-300 font-medium text-xs mt-1' }, 'Applied by default'),
+                React.createElement('p', { className: 'text-gray-400 mt-2' }, 'The AI automatically converts fragmented lines into a smooth, cohesive story, making it perfect for narration. This is based on a high-quality reference translation to ensure a natural flow in any language.')
+              )
+            )
+          ),
+          React.createElement('div', null,
+            React.createElement('label', { htmlFor: 'expansion-percentage', className: 'block text-sm font-medium text-gray-300' }, `Timestamp Expansion (${expansionPercentage}%)`),
+            React.createElement('div', { className: 'mt-2 flex items-center gap-4' },
+              React.createElement('span', { className: 'text-xs text-gray-400' }, '10%'),
+              React.createElement('input', { id: 'expansion-percentage', type: 'range', min: '10', max: '50', step: '1', value: expansionPercentage, onChange: (e) => setExpansionPercentage(Number(e.target.value)), className: 'w-full h-2 bg-gray-700 rounded-lg appearance-none cursor-pointer accent-indigo-500' }),
+              React.createElement('span', { className: 'text-xs text-gray-400' }, '50%')
+            ),
+            React.createElement('p', { className: 'text-xs text-gray-500 mt-1' }, 'Adjust if translated text is longer, to prevent subtitle cutoff.')
+          ),
+          React.createElement('div', null,
+            React.createElement('label', { htmlFor: 'api-keys', className: 'block text-sm font-medium text-gray-300' }, 'API Keys (Round-Robin for long scripts)'),
+            React.createElement('textarea', { id: 'api-keys', value: apiKeys, onChange: (e) => setApiKeys(e.target.value), className: 'mt-1 block w-full bg-gray-900/70 border border-gray-600 rounded-md shadow-sm py-2 px-3 text-gray-200 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm', placeholder: 'Enter one API key per line. If empty, uses the default key.', rows: 3 }),
+            React.createElement('p', { className: 'text-xs text-gray-500 mt-1' }, 'Improves reliability for very long scripts by distributing the workload.')
+          )
+        );
+      };
+      // --- END: components/OptionsPanel.tsx ---
+      
+      // --- START: components/ResultDisplay.tsx ---
+      const ResultDisplay = ({ result }) => {
+        const [copied, setCopied] = useState(false);
+        const handleCopy = () => {
+          navigator.clipboard.writeText(result);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 2000);
+        };
+        const handleDownload = () => {
+          const blob = new Blob([result], { type: 'text/plain' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'translated_subtitles.srt';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+        };
+        return React.createElement('section', { className: 'space-y-4' },
+          React.createElement('h3', { className: 'text-lg font-semibold text-gray-200' }, 'Translated SRT Output'),
+          React.createElement('div', { className: 'relative' },
+            React.createElement('textarea', { readOnly: true, value: result, className: 'w-full h-64 p-3 font-mono text-sm bg-gray-900/80 border border-gray-600 rounded-md text-gray-300 focus:ring-indigo-500 focus:border-indigo-500', placeholder: 'Your translated .srt content will appear here...' })
+          ),
+          React.createElement('div', { className: 'flex flex-col sm:flex-row gap-4' },
+            React.createElement('button', { onClick: handleCopy, className: 'flex-1 flex items-center justify-center gap-2 bg-gray-700 hover:bg-gray-600 text-white font-semibold py-2 px-4 rounded-lg transition-colors duration-200' },
+              copied ? React.createElement(React.Fragment, null, React.createElement(CheckIcon, { className: 'w-5 h-5 text-green-400' }), React.createElement('span', null, 'Copied!')) : React.createElement(React.Fragment, null, React.createElement(ClipboardIcon, { className: 'w-5 h-5' }), React.createElement('span', null, 'Copy to Clipboard'))
+            ),
+            React.createElement('button', { onClick: handleDownload, className: 'flex-1 flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 text-white font-semibold py-2 px-4 rounded-lg transition-colors duration-200' },
+              React.createElement(DownloadIcon, { className: 'w-5 h-5' }),
+              React.createElement('span', null, 'Download .srt File')
+            )
+          )
+        );
+      };
+      // --- END: components/ResultDisplay.tsx ---
+
+      // --- START: components/TabButton.tsx ---
+      const TabButton = ({ label, isActive, onClick, Icon }) => {
+          return React.createElement('button', { onClick, className: `flex-1 flex items-center justify-center gap-2 px-3 py-2.5 text-sm font-medium rounded-md transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900 focus-visible:ring-indigo-500 ${isActive ? 'bg-indigo-600 text-white shadow' : 'text-gray-300 hover:bg-gray-700 hover:text-white'}` },
+              React.createElement(Icon, { className: "w-5 h-5" }),
+              React.createElement('span', { className: "hidden sm:inline" }, label)
+          );
+      };
+      // --- END: components/TabButton.tsx ---
+      
+      // --- START: components/QualityControlPanel.tsx ---
+      const QualityControlPanel = () => {
+        const features = [
+          { title: 'AI-Powered Translation', description: "Utilizes Google's advanced Gemini model for high-fidelity, context-aware translations." },
+          { title: '1:1 Line Matching Integrity', description: 'Ensures every line from the original script is translated, preventing omissions. The final file has the exact same number of subtitle blocks as the original.' },
+          { title: 'Natural Language Style Guide', description: 'Uses a high-quality Burmese translation as the gold standard. This teaches the AI how to transform the fragmented, line-by-line structure of SRT files into a smooth, natural, and cohesive narration script for any target language.' },
+          { title: 'Smart Timestamp Synchronization', description: "Automatically expands subtitle durations based on your selected percentage, preventing translated text from being cut off during playback." },
+          { title: 'Strict Grammatical Adherence', description: 'Follows the proper grammatical rules and sentence structures of the target language for a professional and error-free script.' },
+          { title: 'Meaning Preservation', description: "A core rule that prevents the AI from adding extraneous information, words, or phrases that alter the original script's intent." },
+        ];
+        return React.createElement('div', { className: 'w-full' },
+          React.createElement('div', { className: 'text-center mb-8' },
+            React.createElement('div', { className: 'flex justify-center items-center gap-3 mb-2' },
+              React.createElement(ShieldCheckIcon, { className: 'w-8 h-8 text-cyan-400' }),
+              React.createElement('h2', { className: 'text-2xl sm:text-3xl font-bold tracking-tight text-white' }, 'Quality Control & Features')
+            ),
+            React.createElement('p', { className: 'text-lg text-gray-400' }, 'How we ensure a high-quality, ready-to-use script.')
+          ),
+          React.createElement('div', { className: 'bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-cyan-900/20 ring-1 ring-white/10 p-6 sm:p-8 space-y-6' },
+            React.createElement('ul', { className: 'space-y-4' },
+              features.map((feature, index) => React.createElement('li', { key: index, className: 'flex items-start gap-4' },
+                React.createElement(CheckCircleIcon, { className: 'w-6 h-6 text-cyan-400 flex-shrink-0 mt-1' }),
+                React.createElement('div', null,
+                  React.createElement('h4', { className: 'font-semibold text-gray-100' }, feature.title),
+                  React.createElement('p', { className: 'text-gray-400 text-sm' }, feature.description)
+                )
+              ))
+            )
+          )
+        );
+      };
+      // --- END: components/QualityControlPanel.tsx ---
+      
+      // --- START: components/SrtToTxtConverter.tsx ---
+      const SrtToTxtConverter = () => {
+        const [srtFile, setSrtFile] = useState(null);
+        const [extractedText, setExtractedText] = useState('');
+        const [status, setStatus] = useState('idle');
+        const [analysis, setAnalysis] = useState('');
+        const [isAnalyzing, setIsAnalyzing] = useState(false);
+        const { showError } = useError();
+
+        const handleExtract = useCallback(async () => {
+            if (!srtFile) {
+                showError('Please upload an SRT file first.');
+                return;
+            }
+            setStatus('idle');
+            setExtractedText('');
+            setAnalysis('');
+            try {
+                const srtContent = await srtFile.text();
+                const srtBlocks = parseSrt(srtContent);
+                if (srtBlocks.length === 0) throw new Error("Could not parse SRT file or it's empty.");
+                const textContent = srtBlocks.map(block => block.text).join('\n');
+                setExtractedText(textContent);
+                setStatus('extracted');
+            } catch (error) {
+                const message = error instanceof Error ? error.message : 'An unknown error occurred.';
+                showError(message);
+                setStatus('idle');
+            }
+        }, [srtFile, showError]);
+
+        const handleAnalyze = async () => {
+            if (!extractedText) {
+                showError('Please extract text from a file first.');
+                return;
+            }
+            setIsAnalyzing(true);
+            setAnalysis('');
+            try {
+                const result = await analyzeScript(extractedText);
+                setAnalysis(result);
+            } catch (error) {
+                const message = error instanceof Error ? error.message : 'An unknown error occurred.';
+                showError(message);
+            } finally {
+                setIsAnalyzing(false);
+            }
+        };
+        
+        const handleDownload = () => {
+            if (!extractedText) return;
+            const blob = new Blob([extractedText], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            const originalName = srtFile?.name.replace(/\.srt$/, '') || 'script';
+            a.download = `${originalName}.txt`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        };
+
+        return React.createElement('div', { className: 'w-full' },
+             React.createElement('div', { className: 'text-center mb-8' },
+                React.createElement('div', { className: 'flex justify-center items-center gap-3 mb-2' },
+                    React.createElement(ScissorsIcon, { className: 'w-8 h-8 text-teal-400' }),
+                    React.createElement('h2', { className: 'text-2xl sm:text-3xl font-bold tracking-tight text-white' }, 'SRT to TXT Converter')
+                ),
+                React.createElement('p', { className: 'text-lg text-gray-400' }, 'Extract plain text and analyze scripts with AI.')
+            ),
+            React.createElement('div', { className: 'bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-teal-900/20 ring-1 ring-white/10 p-6 sm:p-8 space-y-6' },
+                React.createElement(FileUpload, { id: 'srt-converter-upload', label: '.srt File to Convert', file: srtFile, onFileChange: setSrtFile, accept: '.srt' }),
+                React.createElement('button', { onClick: handleExtract, disabled: !srtFile, className: 'w-full flex items-center justify-center gap-3 bg-teal-600 hover:bg-teal-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-lg transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-900 focus:ring-teal-500 text-lg shadow-lg shadow-teal-600/30' },
+                    React.createElement(ScissorsIcon, { className: 'w-6 h-6' }),
+                    React.createElement('span', null, 'Extract Text')
+                ),
+                status === 'extracted' && React.createElement('div', { className: 'space-y-6 border-t border-gray-700 pt-6' },
+                    React.createElement('div', null,
+                        React.createElement('h3', { className: 'text-lg font-semibold text-gray-200' }, 'Extracted Text'),
+                        React.createElement('textarea', { readOnly: true, value: extractedText, className: 'mt-2 w-full h-48 p-3 font-sans text-sm bg-gray-900/80 border border-gray-600 rounded-md text-gray-300 focus:ring-teal-500 focus:border-teal-500', placeholder: 'Extracted text will appear here...' })
+                    ),
+                    React.createElement('div', { className: 'flex flex-col sm:flex-row gap-4' },
+                         React.createElement('button', { onClick: handleDownload, className: 'flex-1 flex items-center justify-center gap-2 bg-gray-700 hover:bg-gray-600 text-white font-semibold py-2 px-4 rounded-lg transition-colors duration-200' },
+                            React.createElement(DownloadIcon, { className: 'w-5 h-5' }),
+                            React.createElement('span', null, 'Download .txt File')
+                        ),
+                         React.createElement('button', { onClick: handleAnalyze, disabled: isAnalyzing, className: 'flex-1 flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-semibold py-2 px-4 rounded-lg transition-colors duration-200' },
+                            isAnalyzing ? React.createElement(LoaderIcon, { className: 'w-5 h-5 animate-spin' }) : React.createElement(BrainCircuitIcon, { className: 'w-5 h-5' }),
+                            React.createElement('span', null, isAnalyzing ? 'Analyzing...' : 'Analyze Script')
+                        )
+                    )
+                ),
+                analysis && React.createElement('div', { className: 'space-y-4 border-t border-gray-700 pt-6' },
+                    React.createElement('h3', { className: 'text-lg font-semibold text-gray-200' }, 'Script Analysis'),
+                    React.createElement('div', { className: 'prose prose-invert prose-sm max-w-none p-4 bg-gray-900/80 border border-gray-600 rounded-md text-gray-300', dangerouslySetInnerHTML: { __html: analysis.replace(/\n/g, '<br />').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>').replace(/\* (.*?)(<br \/>|$)/g, '<ul><li>$1</li></ul>') } })
+                )
+            )
+        );
+      };
+      // --- END: components/SrtToTxtConverter.tsx ---
+      
+      // --- START: components/ImageGenerator.tsx ---
+      const ImageGenerator = () => {
+        const [apiKeySelected, setApiKeySelected] = useState(false);
+        const [prompt, setPrompt] = useState('');
+        const [imageSize, setImageSize] = useState('1K');
+        const [loading, setLoading] = useState(false);
+        const [imageUrl, setImageUrl] = useState(null);
+        const { showError } = useError();
+
+        const checkApiKey = useCallback(async () => {
+            if (window.aistudio && typeof window.aistudio.hasSelectedApiKey === 'function') {
+                const hasKey = await window.aistudio.hasSelectedApiKey();
+                setApiKeySelected(hasKey);
+            }
+        }, []);
+
+        useEffect(() => { checkApiKey(); }, [checkApiKey]);
+
+        const handleSelectKey = async () => {
+            if (window.aistudio && typeof window.aistudio.openSelectKey === 'function') {
+                await window.aistudio.openSelectKey();
+                setApiKeySelected(true);
+            } else {
+                showError("API key selection is not available in this environment.");
+            }
+        };
+
+        const handleGenerate = async () => {
+            if (!prompt) {
+                showError('Please enter a prompt to generate an image.');
+                return;
+            }
+            setLoading(true);
+            setImageUrl(null);
+            try {
+                const ai = new GoogleGenAI({ apiKey: window.process.env.API_KEY });
+                const response = await ai.models.generateContent({
+                    model: 'gemini-3-pro-image-preview',
+                    contents: { parts: [{ text: prompt }] },
+                    config: { imageConfig: { aspectRatio: "1:1", imageSize: imageSize } },
+                });
+                let foundImage = false;
+                for (const part of response.candidates[0].content.parts) {
+                    if (part.inlineData) {
+                        setImageUrl(`data:image/png;base64,${part.inlineData.data}`);
+                        foundImage = true;
+                        break; 
+                    }
+                }
+                if (!foundImage) throw new Error("No image data found in the API response.");
+            } catch (err) {
+                console.error(err);
+                const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
+                if (errorMessage.includes("API key not valid")) {
+                     showError("Your API key is invalid. Please select a valid key from a paid GCP project.");
+                     setApiKeySelected(false);
+                } else {
+                    showError(`Failed to generate image: ${errorMessage}`);
+                }
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        if (!apiKeySelected) {
+            return React.createElement('div', { className: "bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-yellow-900/20 ring-1 ring-white/10 p-6 sm:p-8 text-center space-y-4" },
+                React.createElement(AlertTriangleIcon, { className: "mx-auto h-12 w-12 text-yellow-400" }),
+                React.createElement('h2', { className: "text-xl font-bold text-white" }, "API Key Required"),
+                React.createElement('p', { className: "text-gray-400" }, "This model requires you to select your own API key from a paid Google Cloud project."),
+                React.createElement('p', { className: "text-gray-500 text-sm" }, "For more information, see the ", React.createElement('a', { href: "https://ai.google.dev/gemini-api/docs/billing", target: "_blank", rel: "noopener noreferrer", className: "underline hover:text-yellow-400" }, "billing documentation"), "."),
+                React.createElement('button', { onClick: handleSelectKey, className: "mt-4 inline-flex items-center justify-center gap-2 bg-yellow-600 hover:bg-yellow-500 text-white font-bold py-2 px-4 rounded-lg transition-colors duration-200" }, "Select API Key")
+            );
+        }
+
+        return React.createElement('div', { className: "bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-purple-900/20 ring-1 ring-white/10 p-6 sm:p-8 space-y-8" },
+            React.createElement('div', { className: "space-y-2" },
+                 React.createElement('label', { htmlFor: "image-prompt", className: "block text-sm font-medium text-gray-300" }, "Image Prompt"),
+                React.createElement('textarea', { id: "image-prompt", value: prompt, onChange: (e) => setPrompt(e.target.value), placeholder: "e.g., A futuristic city skyline at sunset, with flying cars", className: "w-full h-24 p-3 font-sans text-sm bg-gray-900/70 border border-gray-600 rounded-md text-gray-200 focus:ring-purple-500 focus:border-purple-500" })
+            ),
+            React.createElement('div', { className: "space-y-3" },
+                 React.createElement('label', { className: "block text-sm font-medium text-gray-300" }, "Image Size"),
+                React.createElement('div', { className: "flex items-center gap-4" },
+                    ['1K', '2K', '4K'].map(size => React.createElement('label', { key: size, className: "flex items-center gap-2 cursor-pointer" },
+                        React.createElement('input', { type: "radio", name: "image-size", value: size, checked: imageSize === size, onChange: () => setImageSize(size), className: "w-4 h-4 text-purple-600 bg-gray-700 border-gray-600 focus:ring-purple-500" }),
+                        React.createElement('span', { className: "text-gray-300" }, size)
+                    ))
+                )
+            ),
+            React.createElement('div', { className: "border-t border-gray-700 pt-6" },
+              React.createElement('button', { onClick: handleGenerate, disabled: loading || !prompt, className: "w-full flex items-center justify-center gap-3 bg-purple-600 hover:bg-purple-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-lg transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-900 focus:ring-purple-500 text-lg shadow-lg shadow-purple-600/30" },
+                loading ? React.createElement(React.Fragment, null, React.createElement(LoaderIcon, { className: "animate-spin w-6 h-6" }), React.createElement('span', null, "Generating...")) : React.createElement(React.Fragment, null, React.createElement(ImageIcon, { className: "w-6 h-6" }), React.createElement('span', null, "Generate Image"))
+              )
+            ),
+            imageUrl && React.createElement('div', { className: "mt-6" },
+                React.createElement('h3', { className: "text-lg font-semibold text-gray-200 mb-4" }, "Generated Image"),
+                React.createElement('img', { src: imageUrl, alt: prompt, className: "rounded-lg shadow-lg w-full" })
+            )
+        );
+      };
+      // --- END: components/ImageGenerator.tsx ---
+      
+      // --- START: components/Chatbot.tsx ---
+      const Chatbot = () => {
+        const [chat, setChat] = useState(null);
+        const [messages, setMessages] = useState([]);
+        const [input, setInput] = useState('');
+        const [loading, setLoading] = useState(false);
+        const [useSearch, setUseSearch] = useState(false);
+        const [thinkingMode, setThinkingMode] = useState(false);
+        const messagesEndRef = useRef(null);
+        const { showError } = useError();
+
+        const initializeChat = useCallback(() => {
+            try {
+                const ai = new GoogleGenAI({ apiKey: window.process.env.API_KEY });
+                let model = 'gemini-3-pro-preview';
+                let config = { systemInstruction: 'You are a helpful and creative assistant for content creators. Be friendly and provide insightful answers.' };
+
+                if (useSearch) {
+                    model = 'gemini-3-flash-preview';
+                    config.tools = [{googleSearch: {}}];
+                } else if (thinkingMode) {
+                    model = 'gemini-3-pro-preview';
+                    config.thinkingConfig = { thinkingBudget: 32768 };
+                }
+                const chatSession = ai.chats.create({ model, config });
+                setChat(chatSession);
+                setMessages([]);
+            } catch (err) {
+                console.error(err);
+                showError("Failed to initialize the chat session. Please check the API key and model settings.");
+            }
+        }, [showError, useSearch, thinkingMode]);
+        
+        useEffect(() => { initializeChat(); }, [initializeChat]);
+        useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, loading]);
+
+        const handleSend = async (e) => {
+            e.preventDefault();
+            if (!input.trim() || !chat || loading) return;
+
+            const userMessage = { sender: 'user', text: input };
+            setMessages(prev => [...prev, userMessage]);
+            setInput('');
+            setLoading(true);
+
+            try {
+                const response = await chat.sendMessage({ message: input });
+                const responseText = response.text;
+                if (!responseText) throw new Error("The assistant returned an empty response.");
+                const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
+                const sources = groundingMetadata?.groundingChunks;
+                const botMessage = { sender: 'bot', text: responseText, sources: sources };
+                setMessages(prev => [...prev, botMessage]);
+            } catch (err) {
+                console.error(err);
+                const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
+                showError(`Failed to get response: ${errorMessage}`);
+            } finally {
+                setLoading(false);
+            }
+        };
+
+        const ToggleButton = ({ isEnabled, onToggle, id }) => React.createElement('button', { type: 'button', role: 'switch', 'aria-checked': isEnabled, id, onClick: onToggle, className: `relative inline-flex h-6 w-11 items-center rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-900 focus:ring-cyan-500 ${isEnabled ? 'bg-cyan-600' : 'bg-gray-600'}` }, React.createElement('span', { className: `inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${isEnabled ? 'translate-x-6' : 'translate-x-1'}` }));
+        
+        return React.createElement('div', { className: "bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-cyan-900/20 ring-1 ring-white/10 p-4 sm:p-6 flex flex-col h-[75vh]" },
+            React.createElement('div', { className: "flex-1 overflow-y-auto pr-4 space-y-4" },
+                messages.map((msg, index) => React.createElement('div', { key: index, className: `flex items-start gap-3 ${msg.sender === 'user' ? 'justify-end' : ''}` },
+                    msg.sender === 'bot' && React.createElement(BotIcon, { className: "w-8 h-8 text-cyan-400 flex-shrink-0" }),
+                    React.createElement('div', { className: `max-w-xl p-3 rounded-lg ${msg.sender === 'user' ? 'bg-indigo-600 text-white' : 'bg-gray-700 text-gray-200'}` },
+                        React.createElement('p', { className: "text-sm", style: { whiteSpace: 'pre-wrap' } }, msg.text),
+                        msg.sources && msg.sources.length > 0 && React.createElement('div', { className: "mt-3 border-t border-gray-600 pt-2 text-xs text-gray-400" },
+                            React.createElement('h4', { className: "font-semibold mb-1 text-gray-300" }, "Sources:"),
+                            React.createElement('ul', { className: "space-y-1" },
+                                msg.sources.map((source, i) => source.web?.uri && React.createElement('li', { key: i, className: "flex items-center gap-2" },
+                                    React.createElement('span', { className: "text-gray-500" }, `${i + 1}.`),
+                                    React.createElement('a', { href: source.web.uri, target: "_blank", rel: "noopener noreferrer", className: "text-cyan-400 hover:underline truncate", title: source.web.title ?? source.web.uri }, source.web.title || source.web.uri)
+                                ))
+                            )
+                        )
+                    ),
+                    msg.sender === 'user' && React.createElement(UserIcon, { className: "w-8 h-8 text-indigo-400 flex-shrink-0" })
+                )),
+                loading && React.createElement('div', { className: "flex items-start gap-3" },
+                    React.createElement(BotIcon, { className: "w-8 h-8 text-cyan-400 flex-shrink-0" }),
+                    React.createElement('div', { className: "max-w-md p-3 rounded-lg bg-gray-700 text-gray-200" }, React.createElement(LoaderIcon, { className: "animate-spin w-5 h-5 text-gray-400" }))
+                ),
+                React.createElement('div', { ref: messagesEndRef })
+            ),
+            React.createElement('div', { className: "mt-4 border-t border-gray-700 pt-4 space-y-3 px-1" },
+              React.createElement('div', { className: "flex justify-between items-center" },
+                React.createElement('label', { htmlFor: "search-toggle", className: "flex items-center gap-3 text-sm font-medium text-gray-300 cursor-pointer select-none" },
+                  React.createElement(GoogleIcon, { className: "w-5 h-5 text-gray-400" }), 'Use Google Search (for recent events)'),
+                React.createElement(ToggleButton, { isEnabled: useSearch, onToggle: () => { setUseSearch(s => !s); if (!useSearch) setThinkingMode(false); }, id: "search-toggle" })
+              ),
+              React.createElement('div', { className: "flex justify-between items-center" },
+                React.createElement('label', { htmlFor: "thinking-toggle", className: "flex items-center gap-3 text-sm font-medium text-gray-300 cursor-pointer select-none" },
+                  React.createElement(BrainCircuitIcon, { className: "w-5 h-5 text-gray-400" }), 'Enable Deep Thinking (for complex queries)'),
+                React.createElement(ToggleButton, { isEnabled: thinkingMode, onToggle: () => { setThinkingMode(t => !t); if (!thinkingMode) setUseSearch(false); }, id: "thinking-toggle" })
+              )
+            ),
+            React.createElement('form', { onSubmit: handleSend, className: "mt-4 flex items-center gap-3 border-t border-gray-700 pt-4" },
+                React.createElement('input', { type: "text", value: input, onChange: (e) => setInput(e.target.value), placeholder: "Ask Gemini anything...", className: "flex-1 bg-gray-900/70 border border-gray-600 rounded-lg shadow-sm py-2 px-4 text-gray-200 focus:outline-none focus:ring-cyan-500 focus:border-cyan-500 sm:text-sm", disabled: loading || !chat }),
+                React.createElement('button', { type: "submit", disabled: loading || !input.trim() || !chat, className: "bg-cyan-600 hover:bg-cyan-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold p-2.5 rounded-lg transition-all duration-200 shadow-lg shadow-cyan-600/30" }, React.createElement(SendIcon, { className: "w-5 h-5" }))
+            )
+        );
+      };
+      // --- END: components/Chatbot.tsx ---
+
+      // --- START: components/TrainingCenter.tsx ---
+      const TrainingCenter = () => {
+        const [srtOriginalFile, setSrtOriginalFile] = useState(null);
+        const [srtTranslatedFile, setSrtTranslatedFile] = useState(null);
+        const [styleOriginalFile, setStyleOriginalFile] = useState(null);
+        const [styleTranslatedFile, setStyleTranslatedFile] = useState(null);
+        const [goodExamples, setGoodExamples] = useState([]);
+        const [badExamples, setBadExamples] = useState([]);
+        const [feedbackMessage, setFeedbackMessage] = useState(null);
+        const { showError } = useError();
+
+        const loadData = useCallback(() => {
+            setGoodExamples(getGoodExamples());
+            setBadExamples(getBadExamples());
+        }, []);
+
+        useEffect(() => { loadData(); }, [loadData]);
+
+        const getTextFromFile = async (file) => {
+            const content = await file.text();
+            if (file.name.toLowerCase().endsWith('.srt')) {
+                const blocks = parseSrt(content);
+                if (blocks.length === 0) throw new Error(`Could not parse SRT content from ${file.name}`);
+                return blocks.map(b => b.text).join('\n');
+            } else if (file.name.toLowerCase().endsWith('.txt')) {
+                return content;
+            }
+            throw new Error(`Unsupported file type: ${file.name}. Please use .srt or .txt`);
+        };
+        
+        const handleAddExample = async (originalFile, translatedFile, type) => {
+            if (!originalFile || !translatedFile) {
+                showError("Please upload both an original and a translated file for this section.");
+                return;
+            }
+            try {
+                const originalText = await getTextFromFile(originalFile);
+                const translatedText = await getTextFromFile(translatedFile);
+                if (type === 'srt') {
+                     const originalBlocks = parseSrt(await originalFile.text());
+                     const translatedBlocks = parseSrt(await translatedFile.text());
+                     if (originalBlocks.length !== translatedBlocks.length) {
+                        throw new Error("For SRT training, the number of subtitle blocks in both files must match exactly.");
+                     }
+                }
+                addGoodExample({ original: originalText, translated: translatedText });
+                loadData();
+                setFeedbackMessage({ type, text: 'Successfully added new training example!'});
+                if (type === 'srt') { setSrtOriginalFile(null); setSrtTranslatedFile(null); } 
+                else { setStyleOriginalFile(null); setStyleTranslatedFile(null); }
+                setTimeout(() => setFeedbackMessage(null), 4000);
+            } catch (err) {
+                const message = err instanceof Error ? err.message : "An unknown error occurred.";
+                showError(message);
+            }
+        };
+        
+        const handleDeleteGood = (index) => { deleteGoodExample(index); loadData(); };
+        const handleDeleteBad = (index) => { deleteBadExample(index); loadData(); };
+
+        const ExampleList = ({ title, examples, onDelete, colorClass }) => React.createElement('div', { className: 'space-y-4' },
+            React.createElement('h4', { className: `font-semibold ${colorClass}` }, `${title} (${examples.length})`),
+            React.createElement('div', { className: 'space-y-3 max-h-64 overflow-y-auto pr-2' },
+                examples.length > 0 ? examples.map((ex, i) => React.createElement('div', { key: i, className: 'bg-gray-900/70 p-3 rounded-lg text-xs flex items-start justify-between gap-4' },
+                    React.createElement('div', { className: 'flex-1 space-y-2' },
+                        React.createElement('p', { className: 'text-gray-400' }, React.createElement('strong', null, 'Original:'), ` ${ex.original.substring(0, 100)}...`),
+                        React.createElement('p', { className: 'text-gray-300' }, React.createElement('strong', null, ex.failedTranslation ? 'Failed:' : 'Translated:'), ` ${ (ex.translated || ex.failedTranslation).substring(0,100)}...`)
+                    ),
+                    React.createElement('button', { onClick: () => onDelete(i), className: 'p-1 text-gray-500 hover:text-red-400' }, React.createElement(XIcon, { className: 'w-4 h-4' }))
+                )) : React.createElement('p', { className: 'text-sm text-gray-500' }, `No ${title.toLowerCase()} saved yet.`)
+            )
+        );
+
+        const TrainingSection = ({ title, description, icon, file1, setFile1, file2, setFile2, onAdd, accept, buttonText, buttonClass, feedbackType }) => React.createElement('div', { className: `bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl ${buttonClass.replace('bg-', 'shadow-').replace('-600', '-900/20')} ring-1 ring-white/10 p-6 sm:p-8 space-y-6` },
+            React.createElement('div', { className: 'flex items-center gap-3 text-lg font-semibold text-gray-200' }, icon, React.createElement('h3', null, title)),
+            React.createElement('p', { className: 'text-sm text-gray-400', dangerouslySetInnerHTML: { __html: description } }),
+            React.createElement('div', { className: 'grid grid-cols-1 md:grid-cols-2 gap-6' },
+                React.createElement(FileUpload, { id: `${feedbackType}-original`, label: `Original File (${accept})`, file: file1, onFileChange: setFile1, accept }),
+                React.createElement(FileUpload, { id: `${feedbackType}-translated`, label: `Translated File (${accept})`, file: file2, onFileChange: setFile2, accept })
+            ),
+            React.createElement('button', { onClick: onAdd, disabled: !file1 || !file2, className: `w-full flex items-center justify-center gap-3 ${buttonClass} hover:${buttonClass.replace('600', '500')} disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-lg transition-all duration-200` }, buttonText),
+            feedbackMessage?.type === feedbackType && React.createElement('div', { className: `p-3 text-sm text-green-300 bg-green-900/50 rounded-lg flex items-center gap-2` }, React.createElement(CheckCircleIcon, { className: 'w-5 h-5' }), feedbackMessage.text)
+        );
+
+        return React.createElement('div', { className: 'space-y-12' },
+            React.createElement(TrainingSection, {
+                title: "SRT Structure Training",
+                description: 'Provide a "gold standard" translation where both files are in <strong class="text-gray-300">.srt format</strong>. This helps the AI learn from perfectly structured and timed examples.',
+                icon: React.createElement(FileTextIcon, { className: 'w-6 h-6 text-green-400' }),
+                file1: srtOriginalFile, setFile1: setSrtOriginalFile,
+                file2: srtTranslatedFile, setFile2: setSrtTranslatedFile,
+                onAdd: () => handleAddExample(srtOriginalFile, srtTranslatedFile, 'srt'),
+                accept: '.srt',
+                buttonText: 'Add SRT Example',
+                buttonClass: 'bg-green-600',
+                feedbackType: 'srt'
+            }),
+            React.createElement(TrainingSection, {
+                title: "Translation Style Training",
+                description: 'Teach the AI your preferred translation style. This is flexible and accepts either <strong class="text-gray-300">.srt or .txt</strong> files, as it focuses only on the text content.',
+                icon: React.createElement(UploadCloudIcon, { className: 'w-6 h-6 text-blue-400' }),
+                file1: styleOriginalFile, setFile1: setStyleOriginalFile,
+                file2: styleTranslatedFile, setFile2: setStyleTranslatedFile,
+                onAdd: () => handleAddExample(styleOriginalFile, styleTranslatedFile, 'style'),
+                accept: '.srt,.txt',
+                buttonText: 'Add Style Example',
+                buttonClass: 'bg-blue-600',
+                feedbackType: 'style'
+            }),
+            React.createElement('div', { className: 'bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-gray-900/20 ring-1 ring-white/10 p-6 sm:p-8 space-y-6' },
+                React.createElement('div', { className: 'flex items-center gap-3 text-lg font-semibold text-gray-200' },
+                    React.createElement(GraduationCapIcon, { className: 'w-6 h-6 text-gray-400' }),
+                    React.createElement('h3', null, 'Manage All Training Data')
+                ),
+                React.createElement(ExampleList, { title: 'Good Examples', examples: goodExamples, onDelete: handleDeleteGood, colorClass: 'text-green-400' }),
+                React.createElement(ExampleList, { title: 'Bad Examples', examples: badExamples, onDelete: handleDeleteBad, colorClass: 'text-red-400' })
+            )
+        );
+      };
+      // --- END: components/TrainingCenter.tsx ---
+      
+      // --- START: components/Translator.tsx ---
+      const Translator = () => {
+        const [srtFile, setSrtFile] = useState(null);
+        const [targetLanguage, setTargetLanguage] = useState('Burmese (Myanmar)');
+        const [expansionPercentage, setExpansionPercentage] = useState(15);
+        const [apiKeys, setApiKeys] = useState('');
+        const [status, setStatus] = useState({ state: 'idle', message: '' });
+        const [result, setResult] = useState('');
+        const { showError } = useError();
+        const [originalTxtContent, setOriginalTxtContent] = useState('');
+        const [translatedSentences, setTranslatedSentences] = useState([]);
+        const [feedbackGiven, setFeedbackGiven] = useState(false);
+
+        const canProcess = srtFile && status.state !== 'processing';
+
+        const handleProcess = useCallback(async () => {
+            if (!srtFile) {
+                showError('Please upload an .srt file.');
+                return;
+            }
+            setStatus({ state: 'processing', message: 'Reading and parsing file...' });
+            setResult(''); setFeedbackGiven(false); setOriginalTxtContent(''); setTranslatedSentences([]);
+            try {
+                const srtContent = await srtFile.text();
+                const originalSrtBlocks = parseSrt(srtContent);
+                if (originalSrtBlocks.length === 0) throw new Error('Could not parse SRT file or the file is empty.');
+                const txtContent = originalSrtBlocks.map((block) => block.text).join('\n');
+                setOriginalTxtContent(txtContent);
+                const keysArray = apiKeys.split('\n').filter((k) => k.trim() !== '');
+                const statusMessage = keysArray.length > 1 ? `Translating in parallel with ${keysArray.length} keys...` : 'Translating and polishing with AI...';
+                setStatus({ state: 'processing', message: statusMessage });
+                const processedSentences = await translateAndPolishScript(txtContent, targetLanguage, keysArray);
+                setTranslatedSentences(processedSentences);
+                if (processedSentences.length !== originalSrtBlocks.length) throw new Error(`Translation mismatch: original script has ${originalSrtBlocks.length} lines, but AI returned ${processedSentences.length}.`);
+                setStatus({ state: 'processing', message: 'Rebuilding SRT...' });
+                const translatedSrtBlocks = originalSrtBlocks.map((block, index) => ({ ...block, text: processedSentences[index] || '' }));
+                setStatus({ state: 'processing', message: 'Adjusting timestamps...' });
+                const adjustedSrtBlocks = adjustTimestamps(translatedSrtBlocks, expansionPercentage);
+                setStatus({ state: 'processing', message: 'Generating final SRT file...' });
+                const finalSrt = stringifySrt(adjustedSrtBlocks);
+                setResult(finalSrt);
+                setStatus({ state: 'success', message: 'Processing complete!' });
+            } catch (error) {
+                console.error(error);
+                const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred.';
+                showError(`Failed to process files. ${errorMessage}`);
+                setStatus({ state: 'idle', message: '' });
+            }
+        }, [srtFile, targetLanguage, expansionPercentage, apiKeys, showError]);
+
+        const handleGoodFeedback = () => { addGoodExample({ original: originalTxtContent, translated: translatedSentences.join('\n') }); setFeedbackGiven(true); };
+        const handleBadFeedback = () => { addBadExample({ original: originalTxtContent, failedTranslation: translatedSentences.join('\n') }); setFeedbackGiven(true); };
+
+        return React.createElement('div', { className: 'space-y-16' },
+            React.createElement('div', null,
+                React.createElement('main', { className: 'bg-gray-800/50 backdrop-blur-sm rounded-2xl shadow-2xl shadow-indigo-900/20 ring-1 ring-white/10 p-6 sm:p-8 space-y-8' },
+                    React.createElement('section', null,
+                        React.createElement(FileUpload, { id: 'srt-upload', label: 'Upload Your .srt File', file: srtFile, onFileChange: setSrtFile, accept: '.srt' }),
+                        React.createElement('p', { className: 'text-center text-xs text-gray-500 mt-2' }, 'The app will extract the text, translate it, and put it back into a new SRT file with adjusted timestamps.')
+                    ),
+                    React.createElement(OptionsPanel, { targetLanguage, setTargetLanguage, expansionPercentage, setExpansionPercentage, apiKeys, setApiKeys }),
+                    React.createElement('div', { className: 'border-t border-gray-700 pt-6' },
+                        React.createElement('button', { onClick: handleProcess, disabled: !canProcess, className: 'w-full flex items-center justify-center gap-3 bg-indigo-600 hover:bg-indigo-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-bold py-3 px-4 rounded-lg transition-all duration-200 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-gray-900 focus:ring-indigo-500 text-lg shadow-lg shadow-indigo-600/30' },
+                            status.state === 'processing' ? React.createElement(React.Fragment, null, React.createElement(LoaderIcon, { className: 'animate-spin w-6 h-6' }), React.createElement('span', null, 'Processing...')) : React.createElement(React.Fragment, null, React.createElement(SparklesIcon, { className: 'w-6 h-6' }), React.createElement('span', null, 'Translate & Sync'))
+                        )
+                    ),
+                    status.message && status.state !== 'idle' && status.state !== 'error' && React.createElement('div', { className: `mt-6 p-4 rounded-lg flex items-center gap-3 text-sm ${status.state === 'success' ? 'bg-green-900/50 text-green-300 ring-1 ring-green-500/50' : 'bg-blue-900/50 text-blue-300 ring-1 ring-blue-500/50'}` },
+                        status.state === 'success' && React.createElement(CheckCircleIcon, { className: 'w-5 h-5' }),
+                        status.state === 'processing' && React.createElement(LoaderIcon, { className: 'animate-spin w-5 h-5' }),
+                        React.createElement('span', { className: 'font-medium' }, status.message)
+                    ),
+                    result && status.state === 'success' && React.createElement(React.Fragment, null,
+                        React.createElement(ResultDisplay, { result }),
+                        React.createElement('div', { className: 'border-t border-gray-700 pt-6 space-y-4' },
+                            React.createElement('div', { className: 'flex items-center gap-2 text-lg font-semibold text-gray-200' },
+                                React.createElement(GraduationCapIcon, { className: 'w-6 h-6 text-indigo-400' }),
+                                React.createElement('h3', null, 'Training Feedback')
+                            ),
+                            React.createElement('p', { className: 'text-sm text-gray-400' }, 'Help improve future translations by rating this result. Your feedback is stored in your browser and used to guide the AI in the next job.'),
+                            feedbackGiven ?
+                                React.createElement('div', { className: 'p-4 rounded-lg bg-green-900/50 text-green-300 ring-1 ring-green-500/50 flex items-center justify-center gap-3' }, React.createElement(CheckCircleIcon, { className: 'w-5 h-5' }), React.createElement('span', { className: 'font-medium' }, 'Thank you for your feedback!'))
+                                : React.createElement('div', { className: 'flex flex-col sm:flex-row gap-4' },
+                                    React.createElement('button', { onClick: handleGoodFeedback, className: 'flex-1 bg-green-600 hover:bg-green-500 text-white font-bold py-2 px-4 rounded-lg transition-colors' }, 'Mark as Good Result'),
+                                    React.createElement('button', { onClick: handleBadFeedback, className: 'flex-1 bg-red-600 hover:bg-red-500 text-white font-bold py-2 px-4 rounded-lg transition-colors' }, 'Mark as Bad Result')
+                                )
+                        )
+                    )
+                )
+            ),
+            React.createElement(QualityControlPanel, null)
+        );
+      };
+      // --- END: components/Translator.tsx ---
+
+      // --- START: App.tsx ---
+      const App = () => {
+        const [activeTab, setActiveTab] = useState('translator');
+
+        const renderContent = () => {
+          switch (activeTab) {
+            case 'image': return React.createElement(ImageGenerator);
+            case 'chat': return React.createElement(Chatbot);
+            case 'converter': return React.createElement(SrtToTxtConverter);
+            case 'training': return React.createElement(TrainingCenter);
+            case 'translator':
+            default: return React.createElement(Translator);
+          }
+        };
+
+        const tabs = [
+          { id: 'translator', label: 'Translator', Icon: SparklesIcon },
+          { id: 'image', label: 'Image Gen', Icon: ImageIcon },
+          { id: 'chat', label: 'Chatbot', Icon: MessageSquareIcon },
+          { id: 'converter', label: 'SRT to TXT', Icon: ScissorsIcon },
+          { id: 'training', label: 'Training', Icon: GraduationCapIcon },
+        ];
+
+        return React.createElement(ErrorProvider, null,
+          React.createElement('div', { className: "min-h-screen bg-gray-900 text-gray-100 flex flex-col items-center py-12 px-4 sm:px-6 lg:px-8" },
+            React.createElement(ToastContainer, null),
+            React.createElement('div', { className: "w-full max-w-4xl mx-auto space-y-8" },
+              React.createElement('header', { className: "text-center" },
+                React.createElement('div', { className: "flex justify-center items-center gap-3 mb-2" },
+                  React.createElement(SparklesIcon, { className: "w-8 h-8 text-indigo-400" }),
+                  React.createElement('h1', { className: "text-3xl sm:text-4xl font-bold tracking-tight text-white" }, "SubSync AI Suite")
+                ),
+                React.createElement('p', { className: "text-lg text-gray-400" }, "Your all-in-one AI toolkit for content creation.")
+              ),
+              React.createElement('div', { className: "bg-gray-800/50 backdrop-blur-sm rounded-xl p-2 grid grid-cols-3 sm:flex sm:space-x-2 ring-1 ring-white/10 gap-2" },
+                tabs.map(tab => React.createElement(TabButton, { key: tab.id, label: tab.label, isActive: activeTab === tab.id, onClick: () => setActiveTab(tab.id), Icon: tab.Icon }))
+              ),
+              React.createElement('main', null, renderContent()),
+              React.createElement('footer', { className: "text-center text-gray-500 text-sm pt-8" },
+                React.createElement('p', null, "Powered by Google Gemini API. Built for creators.")
+              )
+            )
+          )
+        );
+      };
+      // --- END: App.tsx ---
+
+      // --- START: index.tsx ---
+      const rootElement = document.getElementById('root');
+      if (!rootElement) throw new Error("Could not find root element to mount to");
+      const root = createRoot(rootElement);
+      root.render(React.createElement(React.StrictMode, null, React.createElement(App)));
+      // --- END: index.tsx ---
+    </script>
+  <script type="module" src="/index.tsx"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+{
+  "name": "SubSync AI Translator",
+  "description": "An intelligent tool to translate, polish, and resynchronize movie scripts and SRT subtitle files for narrators and content creators. It leverages AI to provide natural translations and adjusts timestamps to match the new script's length.",
+  "requestFramePermissions": []
+}
